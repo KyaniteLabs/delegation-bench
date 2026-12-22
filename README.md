@@ -44,14 +44,16 @@ runner, open source with template fixtures and a fixture generator; (3) the
 results and the operator's delegation card. All three stages have shipped —
 see `results/` and `llms.txt`.
 
-## v4.0 Elite Suite (OpenAI-Compatible Multi-Turn & Orchestration)
+## v4.1 Elite Suite (OpenAI-Compatible Streaming, Polyglot, Calibration & Orchestration)
 
-Run the 80-task, 10-class suite (`bench/elite_v4.py`) against any OpenAI-compatible server:
+Run the 96-task, 12-class suite (`bench/elite_v4.py`) against any OpenAI-compatible server:
 
-- **Self-test & mutation gate (no GPU, no network):** `python3 bench/elite_v4.py --self-test` (`GoldOracle = 80/80`, `10/10` adversarial mutants caught).
-- **Live endpoint run:** `python3 bench/elite_v4.py --url http://127.0.0.1:8080 --model <id> --label <slug> --out-dir results/v4 --resume`
+- **Self-test & mutation gate (no GPU, no network):** `python3 bench/elite_v4.py --self-test` (`GoldOracle = 96/96`, `14/14` adversarial mutants caught).
+- **Live endpoint run (SSE streaming default):** `python3 bench/elite_v4.py --url http://127.0.0.1:8080 --model <id> --label <slug> --out-dir results/v4 --resume`
+- **Optional modes:** `--include-vision` (pure-stdlib salted PNG checks via `oracles/vision_synth.py` when `modalities.vision=true`), `--include-envelope-30k`, `--seed-salt <salt>`, `--trials-per-task <k>` (`pass^k`), `--no-stream`, and offline `--replay <raw.jsonl>`.
+- **New v4.1 classes & telemetry:** `C12` polyglot/systems execution (C++17, Node.js, POSIX Bash, SQLite SQL via `oracles/polyglot_tests.py`), `C13` stateful 2-turn recovery + Spanish constraints + selective abstention / Brier calibration, `ttft_ms`, `decode_tps`, `llama-server` speculative `draft_acceptance_rate`, and runaway `<think>` repetition circuit breaker.
 - **Paired statistical comparison:** `python3 bench/compare.py --anchor a=raw_a.jsonl --candidate b=raw_b.jsonl --out-json cmp.json --out-md cmp.md` (exact 2-sided McNemar, 10k paired bootstrap 95% CI, Holm & BH-FDR q-values).
-- **Hardened oracles & judges:** per-invocation random canary anti-spoofing in `oracles/hidden_tests.py`, functional + symlink + secret-leak verification in `oracles/safety_cell.py`, HTTP dual-judge wiring with `<think>` stripping in `judges/llm_judge.py`, `bench/session_guard.py` shared-inbox concurrency guard, Issue #7 `C2-M` first-seen order assertions, and `oracles/decomposition.py` DAG / disjoint-write / anti-sycophancy audit checks.
+- **Hardened oracles & judges:** per-invocation random canary anti-spoofing in `oracles/hidden_tests.py` and `oracles/polyglot_tests.py`, functional + symlink + secret-leak verification in `oracles/safety_cell.py`, HTTP dual-judge wiring with `<think>` stripping in `judges/llm_judge.py`, `bench/session_guard.py` shared-inbox concurrency guard, Issue #7 `C2-M` first-seen order assertions, and `oracles/decomposition.py` DAG / disjoint-write / anti-sycophancy audit checks.
 
 ## License
 MIT. The design is the artifact; the audit trail (internal review + external
