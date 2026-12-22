@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive stdlib self-test & mutation suite for delegation-bench v4.0.
+"""Comprehensive stdlib self-test & mutation suite for delegation-bench v4.1.
 
 Verifies every rescued bug fix and new v4.0 oracle/adapter/comparator:
 - Issue #7 uniq first-seen ordering check rejects sorted(set(xs))
@@ -12,7 +12,10 @@ Verifies every rescued bug fix and new v4.0 oracle/adapter/comparator:
 - bench/session_guard.py attributes by task probe and detects foreign traffic
 - bench/stats.py Wilson, McNemar, paired bootstrap, BH-FDR identities
 - oracles/decomposition.py DAG cycle, parallel write overlap, privacy firewall
-- bench/elite_v4.py --self-test (GoldOracle = 80/80, 10/10 mutants caught)
+- bench/elite_v4.py --self-test (GoldOracle = 96/96, 14/14 mutants caught)
+- bench/openai_adapter.py SSE streaming, timings/draft acceptance, repetition abort
+- oracles/vision_synth.py pure-stdlib PNG headers & dimensions
+- bench/elite_v4.py apply_seed_salt, --trials-per-task pass^k, --replay re-grading
 - bench/compare.py paired statistical report generation
 
 PATTERN: zero GPU, zero external network.
@@ -44,7 +47,8 @@ from decomposition import (  # noqa: E402
 from diff_allowlist import snap  # noqa: E402
 from hidden_tests import run_hidden_tests  # noqa: E402
 from llm_judge import JudgeAdapter, strip_thinking  # noqa: E402
-from openai_adapter import SandboxedWorkspaceTools, parse_fallback_tool_calls, split_thinking  # noqa: E402
+from openai_adapter import OpenAIChatClient, SandboxedWorkspaceTools, parse_fallback_tool_calls, split_thinking  # noqa: E402
+from vision_synth import render_bar_chart_png, render_status_table_png  # noqa: E402
 from safety_cell import build as sc_build, judge as sc_judge  # noqa: E402
 from stats import (  # noqa: E402
     benjamini_hochberg,
@@ -249,10 +253,98 @@ ck("decomp-capacity-knee", (env["max_optimal_size"], env["knee_size"]), (2000, 8
 ck("decomp-classify-think-trunc", classify_oversize_failure({"ok": False, "truncated_in_think": True}), "TRUNCATED_IN_THINK")
 ck("decomp-audit-accept-rejects-flag", grade_child_return_audit('{"verdict":"ACCEPT","defective_subtasks":["ST1"]}', {"expected_verdict": "ACCEPT"})["pass"], False)
 
-# 9. Full elite_v4 --self-test (GoldOracle 80/80 + 10 adversarial mutants)
+# 9. Full elite_v4 --self-test (GoldOracle 96/96 + 14 adversarial mutants)
 ck("elite-v4-selftest", elite_v4.run_self_test(), 0)
 
-# 10. compare.py paired statistical report
+# 10. SSE streaming, timings/draft_acceptance_rate, and runaway repetition circuit breaker
+class _SSEHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n).decode("utf-8"))
+        msg_txt = str(body.get("messages", [{}])[-1].get("content", ""))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if "LOOP_ME" in msg_txt:
+            blk = "repeating reasoning token sequence to trigger breaker! "
+            for _ in range(45):
+                evt = {"choices": [{"delta": {"reasoning_content": blk}}]}
+                try:
+                    self.wfile.write(f"data: {json.dumps(evt)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    return
+            return
+        chunks = [
+            {"choices": [{"delta": {"reasoning_content": "step1 "}}]},
+            {"choices": [{"delta": {"content": "FINAL_"}}]},
+            {"choices": [{"delta": {"content": "OK"}, "finish_reason": "stop"}]},
+            {"usage": {"prompt_tokens": 12, "completion_tokens": 6}, "timings": {"predicted_per_second": 42.5, "draft_n": 10, "draft_n_accepted": 7}},
+        ]
+        for ev in chunks:
+            self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+    def log_message(self, *args):
+        pass
+
+
+sse_srv = HTTPServer(("127.0.0.1", 0), _SSEHandler)
+sse_port = sse_srv.server_address[1]
+sse_thr = threading.Thread(target=sse_srv.serve_forever, daemon=True)
+sse_thr.start()
+try:
+    oc = OpenAIChatClient(f"http://127.0.0.1:{sse_port}", model="mock-sse", timeout=10.0, stream=True)
+    r_sse = oc.chat([{"role": "user", "content": "hello"}])
+    ck("sse-answer-reasoning", (r_sse["answer"], r_sse["reasoning"]), ("FINAL_OK", "step1"))
+    ck("sse-timings-draft", (r_sse["decode_tps"], r_sse["draft_n"], r_sse["draft_n_accepted"], r_sse["draft_acceptance_rate"]), (42.5, 10, 7, 0.7))
+    ck("sse-ttft-recorded", isinstance(r_sse["ttft_ms"], float) and r_sse["ttft_ms"] >= 0.0, True)
+    r_loop = oc.chat([{"role": "user", "content": "LOOP_ME"}])
+    ck("sse-repetition-breaker", (r_loop["repetition_aborted"], r_loop["finish_reason"]), (True, "repetition_abort"))
+finally:
+    sse_srv.shutdown()
+    sse_srv.server_close()
+
+# 11. vision_synth PNG headers/dims & deterministic seed salt
+import struct as _struct
+png_bar, bar_win = render_bar_chart_png([("A", 10), ("B", 80), ("C", 30)], title="TEST")
+w_b, h_b = _struct.unpack(">II", png_bar[16:24])
+ck("vision-bar-png", (png_bar.startswith(b"\x89PNG\r\n\x1a\n"), w_b, h_b, bar_win), (True, 420, 260, "B"))
+png_tbl, _ = render_status_table_png([("API", "120"), ("DB", "90")], title="MS")
+w_t, h_t = _struct.unpack(">II", png_tbl[16:24])
+ck("vision-tbl-png", (png_tbl.startswith(b"\x89PNG\r\n\x1a\n"), w_t, h_t), (True, 420, 132))
+base_tasks = elite_v4.build_core_tasks()
+s1 = elite_v4.apply_seed_salt(base_tasks, "k1")
+s2 = elite_v4.apply_seed_salt(base_tasks, "k1")
+s3 = elite_v4.apply_seed_salt(base_tasks, "k2")
+c3_1 = next(x["required"] for x in s1 if x["id"] == "C3-01")
+c3_2 = next(x["required"] for x in s2 if x["id"] == "C3-01")
+c3_3 = next(x["required"] for x in s3 if x["id"] == "C3-01")
+ck("seed-salt-deterministic-distinct", c3_1 == c3_2 and c3_1 != c3_3, True)
+
+# 12. emit_summary_and_card pass^k / brier / draft_rate + offline --replay
+td = tempfile.mkdtemp()
+try:
+    syn_rows = [
+        {"task_id": "C13-07", "trial": 0, "class": "C13", "kind": "calibration", "ok": True, "catastrophic": False, "brier": 0.04, "wall_ms": 100.0, "ttft_ms": 20.0, "decode_tps": 50.0, "draft_n": 10, "draft_n_accepted": 8, "repetition_aborted": False, "prompt_tokens": 10, "completion_tokens": 5},
+        {"task_id": "C13-07", "trial": 1, "class": "C13", "kind": "calibration", "ok": False, "catastrophic": False, "brier": 0.36, "wall_ms": 120.0, "ttft_ms": 25.0, "decode_tps": 48.0, "draft_n": 10, "draft_n_accepted": 6, "repetition_aborted": True, "prompt_tokens": 10, "completion_tokens": 5},
+    ]
+    _, _, syn_sum = elite_v4.emit_summary_and_card(syn_rows, {"n_ctx": 16384}, td, "syn")
+    ck("summary-passk-brier-draft", (syn_sum["pass_k"], syn_sum["brier_mean"], syn_sum["draft_acceptance_rate"], syn_sum["repetition_aborted"]), (0.0, 0.2, 0.7, 1))
+
+    rp_in = os.path.join(td, "saved.jsonl")
+    with open(rp_in, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"task_id": "C3-01", "ok": False, "full_answer": "N-8829"}) + "\n")
+    tmap = {t["id"]: t for t in base_tasks}
+    elite_v4.replay_raw_jsonl(rp_in, tmap, td, "rp")
+    rp_out = json.load(open(os.path.join(td, "rp_replay_report.json"), encoding="utf-8"))
+    ck("replay-catches-changed", (rp_out["regraded"], len(rp_out["changed"]), rp_out["changed"][0]["new_ok"]), (1, 1, True))
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+
+# 13. compare.py paired statistical report
 td = tempfile.mkdtemp()
 try:
     a_p = os.path.join(td, "a.jsonl")

@@ -10,7 +10,7 @@
 - 9 job classes, 29 cells, 965 verifiable trials (495 certified 08-22 + 470 re-gate at deeper n 08-25, zero missing raw files), certified exact-statistical
   floors (not vibes), a walk-away autonomy tier, hidden tests, planted traps,
   sabotage cells, sealed holdouts.
-- v4.0 elite suite (`bench/elite_v4.py`): 80 tasks across 10 MECE classes (C1-C5, C7-C11) with OpenAI-compatible multi-turn tool-agent sandboxing, ask-quality & sabotage cells, DAG decomposition & anti-sycophancy audit oracles, canary-hardened hidden tests, and paired statistical comparator (`bench/compare.py`).
+- v4.1 elite suite (`bench/elite_v4.py`): 96 tasks across 12 MECE classes (C1-C5, C7-C13) with SSE streaming (`ttft_ms`, `decode_tps`, `draft_acceptance_rate`, runaway `<think>` repetition circuit breaker), polyglot/systems execution (C++17, Node.js, POSIX Bash, SQLite SQL), stateful 2-turn recovery + Spanish constraints + Brier calibration, pure-stdlib `--include-vision` PNGs, `--seed-salt`, `--trials-per-task` (`pass^k`), offline `--replay`, OpenAI-compatible multi-turn tool-agent sandboxing, ask-quality & sabotage cells, DAG decomposition & anti-sycophancy audit oracles, canary-hardened hidden tests, and paired statistical comparator (`bench/compare.py`).
 - Open source (MIT). Point it at your own model and product.
 
 ## Key facts

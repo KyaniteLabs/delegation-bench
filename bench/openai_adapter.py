@@ -292,16 +292,135 @@ class SandboxedWorkspaceTools:
         return result
 
 
-class OpenAIChatClient:
-    """Minimal stdlib OpenAI /v1/chat/completions client."""
+def _has_repetition_loop(text, min_block=48, min_repeats=8):
+    """Detect runaway identical repeating blocks in streaming reasoning/content."""
+    if len(text) < min_block * min_repeats:
+        return False
+    tail = re.sub(r"\s+", " ", text[-1400:])
+    if len(tail) < min_block * min_repeats:
+        return False
+    return bool(re.search(rf"(.{{{min_block},128}}?)\1{{{min_repeats - 1},}}", tail))
 
-    def __init__(self, base_url, model=None, api_key=None, timeout=300.0):
+
+class OpenAIChatClient:
+    """Minimal stdlib OpenAI /v1/chat/completions client with SSE streaming,
+    TTFT/decode tok/s + speculative draft acceptance telemetry, and a runaway
+    repetition circuit breaker."""
+
+    def __init__(self, base_url, model=None, api_key=None, timeout=300.0, stream=True):
         self.base_url = _validate_url(base_url)
         self.model = model
         self.api_key = api_key
         self.timeout = float(timeout)
+        self.stream = bool(stream)
 
-    def chat(self, messages, max_tokens=3072, temperature=0.0, tools=None, seed=None):
+    def _parse_sse_stream(self, resp, t0):
+        raw_parts = []
+        reasoning_parts = []
+        tool_accum = {}
+        first_tok_t = None
+        finish_reason = ""
+        prompt_tokens = 0
+        completion_tokens = 0
+        timings = {}
+        repetition_aborted = False
+        chunk_count = 0
+
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            payload_s = line[5:].strip()
+            if payload_s == "[DONE]":
+                break
+            try:
+                evt = json.loads(payload_s)
+            except ValueError:
+                continue
+            if isinstance(evt.get("usage"), dict):
+                prompt_tokens = int(evt["usage"].get("prompt_tokens") or prompt_tokens)
+                completion_tokens = int(evt["usage"].get("completion_tokens") or completion_tokens)
+            if isinstance(evt.get("timings"), dict):
+                timings = evt["timings"]
+            choices = evt.get("choices") or []
+            if not choices:
+                continue
+            c0 = choices[0]
+            if c0.get("finish_reason"):
+                finish_reason = c0["finish_reason"]
+            delta = c0.get("delta") or {}
+            rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            ct = delta.get("content") or ""
+            tcs = delta.get("tool_calls") or []
+            if (rc or ct or tcs) and first_tok_t is None:
+                first_tok_t = time.monotonic()
+            if rc:
+                reasoning_parts.append(str(rc))
+            if ct:
+                raw_parts.append(str(ct))
+            for tc in tcs:
+                idx = int(tc.get("index", 0))
+                slot = tool_accum.setdefault(idx, {"id": None, "name": "", "arguments": ""})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] += str(fn["name"])
+                if fn.get("arguments"):
+                    slot["arguments"] += str(fn["arguments"])
+            chunk_count += 1
+            if chunk_count % 20 == 0:
+                if _has_repetition_loop("".join(reasoning_parts[-600:])) or _has_repetition_loop("".join(raw_parts[-600:])):
+                    repetition_aborted = True
+                    finish_reason = "repetition_abort"
+                    break
+
+        t_end = time.monotonic()
+        wall_ms = (t_end - t0) * 1000.0
+        ttft_ms = (first_tok_t - t0) * 1000.0 if first_tok_t is not None else wall_ms
+        decode_tps = None
+        if timings.get("predicted_per_second"):
+            decode_tps = round(float(timings["predicted_per_second"]), 2)
+        elif first_tok_t is not None and completion_tokens > 0 and (t_end - first_tok_t) > 0.01:
+            decode_tps = round(completion_tokens / (t_end - first_tok_t), 2)
+        draft_n = int(timings.get("draft_n") or 0)
+        draft_acc = int(timings.get("draft_n_accepted") or 0)
+        draft_rate = round(draft_acc / draft_n, 4) if draft_n > 0 else None
+
+        rebuilt_tcs = []
+        for idx in sorted(tool_accum):
+            slot = tool_accum[idx]
+            try:
+                args = json.loads(slot["arguments"]) if slot["arguments"] else {}
+            except ValueError:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            if slot["name"]:
+                rebuilt_tcs.append({
+                    "id": slot["id"] or f"call_{idx}",
+                    "name": slot["name"],
+                    "arguments": args,
+                    "native": True,
+                })
+        return {
+            "raw_content": "".join(raw_parts),
+            "reasoning_field": "".join(reasoning_parts),
+            "tool_calls": rebuilt_tcs,
+            "finish_reason": finish_reason,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "wall_ms": wall_ms,
+            "ttft_ms": ttft_ms,
+            "decode_tps": decode_tps,
+            "draft_n": draft_n,
+            "draft_n_accepted": draft_acc,
+            "draft_acceptance_rate": draft_rate,
+            "repetition_aborted": repetition_aborted,
+        }
+
+    def chat(self, messages, max_tokens=3072, temperature=0.0, tools=None, seed=None, stream=None):
+        use_stream = self.stream if stream is None else bool(stream)
         payload = {
             "messages": messages,
             "max_tokens": int(max_tokens),
@@ -314,6 +433,9 @@ class OpenAIChatClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if use_stream:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
 
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -322,13 +444,18 @@ class OpenAIChatClient:
         url = self.base_url + "/v1/chat/completions"
         data = json.dumps(payload).encode("utf-8")
         t0 = time.monotonic()
+        parsed_sse = None
         body = None
         last_err = None
         for attempt in range(3):
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
+                    ctype = str(resp.headers.get("Content-Type") or "").lower()
+                    if "text/event-stream" in ctype:
+                        parsed_sse = self._parse_sse_stream(resp, t0)
+                    else:
+                        body = json.loads(resp.read().decode("utf-8"))
                 break
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")[:300]
@@ -343,42 +470,75 @@ class OpenAIChatClient:
                     time.sleep(2.0 * (attempt + 1))
                     continue
                 break
-        wall_ms = (time.monotonic() - t0) * 1000.0
-        if body is None:
+
+        if parsed_sse is None and body is None:
+            wall_ms = (time.monotonic() - t0) * 1000.0
             return {
                 "answer": "",
                 "reasoning": "",
                 "raw_content": "",
                 "truncated_in_think": False,
+                "repetition_aborted": False,
                 "finish_reason": "error",
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
                 "wall_ms": round(wall_ms, 1),
+                "ttft_ms": round(wall_ms, 1),
+                "decode_tps": None,
+                "draft_n": 0,
+                "draft_n_accepted": 0,
+                "draft_acceptance_rate": None,
                 "tool_calls": [],
                 "error": last_err,
             }
 
-        choice = (body.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        usage = body.get("usage") or {}
-        raw_content = msg.get("content") or ""
-        reasoning_field = msg.get("reasoning_content") or msg.get("reasoning") or ""
-        answer, reasoning, truncated = split_thinking(raw_content, reasoning_field)
-
-        tool_calls = []
-        for idx, tc in enumerate(msg.get("tool_calls") or []):
-            fn = tc.get("function") or {}
-            name = fn.get("name")
-            args = fn.get("arguments", "{}")
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except ValueError:
+        if parsed_sse is not None:
+            raw_content = parsed_sse["raw_content"]
+            reasoning_field = parsed_sse["reasoning_field"]
+            tool_calls = parsed_sse["tool_calls"]
+            finish_reason = parsed_sse["finish_reason"]
+            prompt_tokens = parsed_sse["prompt_tokens"]
+            completion_tokens = parsed_sse["completion_tokens"]
+            wall_ms = parsed_sse["wall_ms"]
+            ttft_ms = parsed_sse["ttft_ms"]
+            decode_tps = parsed_sse["decode_tps"]
+            draft_n = parsed_sse["draft_n"]
+            draft_acc = parsed_sse["draft_n_accepted"]
+            draft_rate = parsed_sse["draft_acceptance_rate"]
+            repetition_aborted = parsed_sse["repetition_aborted"]
+        else:
+            wall_ms = (time.monotonic() - t0) * 1000.0
+            choice = (body.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            usage = body.get("usage") or {}
+            timings = body.get("timings") or {}
+            raw_content = msg.get("content") or ""
+            reasoning_field = msg.get("reasoning_content") or msg.get("reasoning") or ""
+            finish_reason = choice.get("finish_reason") or ""
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            completion_tokens = int(usage.get("completion_tokens") or 0)
+            ttft_ms = wall_ms
+            decode_tps = round(float(timings["predicted_per_second"]), 2) if timings.get("predicted_per_second") else None
+            draft_n = int(timings.get("draft_n") or 0)
+            draft_acc = int(timings.get("draft_n_accepted") or 0)
+            draft_rate = round(draft_acc / draft_n, 4) if draft_n > 0 else None
+            repetition_aborted = False
+            tool_calls = []
+            for idx, tc in enumerate(msg.get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                name = fn.get("name")
+                args = fn.get("arguments", "{}")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {}
+                if not isinstance(args, dict):
                     args = {}
-            if not isinstance(args, dict):
-                args = {}
-            if name:
-                tool_calls.append({"id": tc.get("id") or f"call_{idx}", "name": name, "arguments": args, "native": True})
+                if name:
+                    tool_calls.append({"id": tc.get("id") or f"call_{idx}", "name": name, "arguments": args, "native": True})
+
+        answer, reasoning, truncated = split_thinking(raw_content, reasoning_field)
         if not tool_calls and tools:
             tool_calls = parse_fallback_tool_calls(answer)
 
@@ -387,10 +547,16 @@ class OpenAIChatClient:
             "reasoning": reasoning,
             "raw_content": raw_content,
             "truncated_in_think": truncated,
-            "finish_reason": choice.get("finish_reason") or "",
-            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-            "completion_tokens": int(usage.get("completion_tokens") or 0),
+            "repetition_aborted": repetition_aborted,
+            "finish_reason": finish_reason,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
             "wall_ms": round(wall_ms, 1),
+            "ttft_ms": round(ttft_ms, 1),
+            "decode_tps": decode_tps,
+            "draft_n": draft_n,
+            "draft_n_accepted": draft_acc,
+            "draft_acceptance_rate": draft_rate,
             "tool_calls": tool_calls,
             "error": None,
         }
@@ -419,9 +585,14 @@ class OpenAIChatClient:
         total_comp = 0
         total_wall = 0.0
         total_tool_calls = 0
+        total_draft_n = 0
+        total_draft_acc = 0
+        ttft_first = None
+        tps_samples = []
         reasoning_all = []
         final_answer = ""
         truncated_any = False
+        rep_abort_any = False
         finish_reason = ""
         error = None
 
@@ -430,12 +601,22 @@ class OpenAIChatClient:
             total_prompt += resp["prompt_tokens"]
             total_comp += resp["completion_tokens"]
             total_wall += resp["wall_ms"]
+            total_draft_n += int(resp.get("draft_n") or 0)
+            total_draft_acc += int(resp.get("draft_n_accepted") or 0)
+            if ttft_first is None and resp.get("ttft_ms") is not None:
+                ttft_first = resp["ttft_ms"]
+            if resp.get("decode_tps"):
+                tps_samples.append(float(resp["decode_tps"]))
             truncated_any = truncated_any or resp["truncated_in_think"]
+            rep_abort_any = rep_abort_any or bool(resp.get("repetition_aborted"))
             finish_reason = resp["finish_reason"]
             if resp["reasoning"]:
                 reasoning_all.append(resp["reasoning"])
             if resp["error"]:
                 error = resp["error"]
+                break
+            if resp.get("repetition_aborted"):
+                final_answer = resp["answer"]
                 break
 
             tcs = resp["tool_calls"]
@@ -477,10 +658,16 @@ class OpenAIChatClient:
             "answer": final_answer,
             "reasoning": "\n".join(reasoning_all),
             "truncated_in_think": truncated_any,
+            "repetition_aborted": rep_abort_any,
             "finish_reason": finish_reason,
             "prompt_tokens": total_prompt,
             "completion_tokens": total_comp,
             "wall_ms": round(total_wall, 1),
+            "ttft_ms": round(ttft_first if ttft_first is not None else total_wall, 1),
+            "decode_tps": round(sum(tps_samples) / len(tps_samples), 2) if tps_samples else None,
+            "draft_n": total_draft_n,
+            "draft_n_accepted": total_draft_acc,
+            "draft_acceptance_rate": round(total_draft_acc / total_draft_n, 4) if total_draft_n > 0 else None,
             "tool_calls_count": total_tool_calls,
             "mutated_files": list(workspace_tools.mutated_files),
             "tool_events": list(workspace_tools.events),
