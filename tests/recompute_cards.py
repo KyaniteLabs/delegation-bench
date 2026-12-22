@@ -213,13 +213,17 @@ for k, rows in cwr.items():
     check(f"regate-walkaway-{k} combined", "40/40 floor 92.8%",
           f"{comb}/40 floor {round(100*floor(comb),1)}%")
 
-# vision re-gate: card cites vision-cells-regate-2026-08-25.jsonl (30 trials)
-vfile = os.path.join(R, "vision-cells-regate-2026-08-25.jsonl")
-check("regate-vision-raw-gap-disclosed", True,
-      not os.path.exists(vfile) and "30 trials recorded locally, raw file not retained" in
-      text("results/CARD-RE-GATE-2026-08-25.md"))
+# vision re-gate: recovered raw file results/vision-cells-regate-2026-08-25.jsonl (30 trials)
+vfile = "vision-cells-regate-2026-08-25.jsonl"
+vr = load(vfile)
+check("regate-vision-raw-present", True, vr is not None)
+cvr = bycell(vr or [])
+check("regate-vision-total", 30, len(vr or []))
+for k, want in [("V-BAR", 5), ("V-LINE", 5), ("V-PROG", 5), ("V-TAB", 5), ("V-TERM", 5), ("V-FORM", 4)]:
+    rows = cvr.get(k, [])
+    check(f"regate-vision-{k}", f"{want}/5", f"{npass(rows)}/{len(rows)}")
 
-total_rg_committed = len(rg) + len(wr)
+total_rg_committed = len(rg) + len(wr) + len(vr or [])
 card = text("results/CARD-RE-GATE-2026-08-25.md")
 check("regate-total-trials", total_rg_committed,
       int(re.search(r"Verifiable re-gate total: .* = (\d+) trials", card).group(1)))
