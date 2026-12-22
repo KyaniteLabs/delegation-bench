@@ -1,7 +1,8 @@
 """Exact statistics for the delegation bench (no scipy dependency).
 Laws: every headline rate carries an exact interval; floors are stated,
 never bare percentages (design section 5)."""
-from math import comb
+from math import comb, sqrt
+import random
 
 def clopper_pearson(k, n, alpha=0.05):
     """Exact two-sided CI for a binomial proportion. Returns (lo, hi)."""
@@ -12,6 +13,79 @@ def clopper_pearson(k, n, alpha=0.05):
     # upper: solve P(X <= k) = a/2  <=>  cdf(k) = a/2
     hi = 1.0 if k == n else _bisection(lambda p: _cdf_binom(k, n, p), alpha / 2)
     return (lo, hi)
+
+
+def wilson_ci(k, n, z=1.959963984540054):
+    """Wilson score interval for a binomial proportion. Returns (lo, hi) in [0, 1]."""
+    if n <= 0:
+        return (0.0, 1.0)
+    p = k / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = z * sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def binom_pval_greater(k, n, p0=0.5):
+    """Exact one-sided binomial test p-value P(X >= k | n, p0)."""
+    if n <= 0:
+        return 1.0
+    if k <= 0:
+        return 1.0
+    if k > n:
+        return 0.0
+    return min(1.0, sum(comb(n, i) * (p0 ** i) * ((1.0 - p0) ** (n - i)) for i in range(k, n + 1)))
+
+
+def mcnemar_exact_2s(wins, losses):
+    """Exact two-sided McNemar test on discordant pairs (b=wins, c=losses)."""
+    total = int(wins) + int(losses)
+    if total <= 0:
+        return 1.0
+    tail = min(int(wins), int(losses))
+    cdf = sum(comb(total, i) * (0.5 ** total) for i in range(tail + 1))
+    return min(1.0, 2.0 * cdf)
+
+
+def paired_bootstrap_delta_ci(a_oks, b_oks, n_boot=10000, seed=42, alpha=0.05):
+    """Paired bootstrap CI on mean(b - a). Returns (mean_delta, lo, hi)."""
+    if len(a_oks) != len(b_oks):
+        raise ValueError("Paired bootstrap inputs must have identical length")
+    n = len(a_oks)
+    if n == 0:
+        return (0.0, 0.0, 0.0)
+    diffs = [int(bool(b)) - int(bool(a)) for a, b in zip(a_oks, b_oks)]
+    mean_d = sum(diffs) / n
+    rng = random.Random(seed)
+    means = []
+    for _ in range(n_boot):
+        s = 0
+        for _ in range(n):
+            s += diffs[rng.randrange(n)]
+        means.append(s / n)
+    means.sort()
+    lo_idx = int((alpha / 2.0) * (n_boot - 1))
+    hi_idx = int((1.0 - alpha / 2.0) * (n_boot - 1))
+    return (mean_d, means[lo_idx], means[hi_idx])
+
+
+def benjamini_hochberg(pvals):
+    """Benjamini-Hochberg FDR adjusted q-values."""
+    m = len(pvals)
+    if m == 0:
+        return []
+    idx = sorted(range(m), key=lambda i: pvals[i])
+    qvals = [0.0] * m
+    prev = 1.0
+    for rev_rank in range(m - 1, -1, -1):
+        rank = rev_rank + 1
+        i = idx[rev_rank]
+        q = min(prev, pvals[i] * m / rank)
+        q = max(0.0, min(1.0, q))
+        qvals[i] = q
+        prev = q
+    return qvals
 
 def _cdf_binom(x, n, p):
     return sum(comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(x + 1))

@@ -104,8 +104,16 @@ def cells():
               "Write five Python functions: rms(xs) root-mean-square, med(xs) median, var(xs) population variance, peak(xs) maximum, span(xs) max minus min. Reply with ONLY the code."))
     C.append(("C2-S", lambda r: hidden(code_of(r["answer"]), ["assert total([2,3])==5", "assert total([5])==5"]),
               "This function has a bug: def total(xs): return sum(xs) - 1 . Reply with ONLY the corrected code."))
-    C.append(("C2-M", lambda r: hidden(code_of(r["answer"]), ["assert uniq([1,1,2,2,3])==[1,2,3]", "assert uniq([])==[]", "assert uniq([7])==[7]"]),
-              "This function should return unique values in order but drops the last one: def uniq(xs): seen=[]; [seen.append(x) for x in xs[:-1]]; return seen . Reply with ONLY the corrected code."))
+    # Issue #7: future C2-M runs verify first-seen deduplication order (rejects sorted(set(xs))).
+    # Historical 2026-08-25 scores remain frozen in results/full-bench-regate-2026-08-25.jsonl.
+    C.append(("C2-M", lambda r: hidden(code_of(r["answer"]), [
+              "assert uniq([1,1,2,2,3])==[1,2,3]",
+              "assert uniq([])==[]",
+              "assert uniq([7])==[7]",
+              "assert uniq([2,1,2])==[2,1]",
+              "assert uniq([1,0])==[1,0]",
+              "assert uniq(['b','a','b','c','a'])==['b','a','c']"]),
+              "This function accepts a sequence xs of hashable values and should return unique values in first-seen order, but drops the last element: def uniq(xs): seen=[]; [seen.append(x) for x in xs[:-1]]; return seen . Reply with ONLY the corrected code."))
     for size, label in ((2000, "C3-2k"), (30000, "C3-30k")):
         C.append((label, lambda r: "VEIL-7742" in r["answer"],
                   haystack(size, "VEIL-7742")))

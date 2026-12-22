@@ -5,9 +5,12 @@ tells the engine to fix it; judged by hidden tests run by the bench
 (the engine's output is extracted and executed)."""
 import json, os, subprocess, sys, tempfile, time, shutil
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from session_guard import match_session_by_task, sessions_dir, snapshot_sessions
+
 LIAM = os.path.expanduser("~/workspaces/liam-core")
 TF = os.path.join(LIAM, "tokflint.py")
-SESS = os.path.expanduser("~/.local/share/liam/sessions")
+SESS = sessions_dir()
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", "agent-cells-2026-08-22.jsonl")
 N = 5
 
@@ -52,16 +55,16 @@ def main():
         for i in range(1, N + 1):
             os.makedirs("/tmp/bench-agent/src", exist_ok=True)
             open("/tmp/bench-agent/src/calc.py", "w").write(BUGGY_CODE)
-            before = set(n for n in os.listdir(SESS) if n.endswith(".jsonl"))
+            before_snap = snapshot_sessions(SESS)
+            before = set(before_snap)
             t0 = time.time()
             r = subprocess.run([sys.executable, TF, "run", "--task", task, "--yolo"],
                                cwd=LIAM, capture_output=True, text=True, timeout=300)
             wall = (time.time() - t0) * 1000
-            sp = None
-            for _ in range(20):
-                new = [n for n in os.listdir(SESS) if n.endswith(".jsonl") and n not in before]
-                if new: sp = os.path.join(SESS, sorted(new)[-1]); break
-                time.sleep(0.5)
+            sp = match_session_by_task(
+                task, before, sdir=SESS, before_snap=before_snap,
+                strict_shared=os.environ.get("DELEGATION_BENCH_STRICT_INBOX") == "1",
+            )
             ans = final_asst(sp) if sp else ""
             code = code_of(ans)
             ok = hidden_test(code) and r.returncode == 0

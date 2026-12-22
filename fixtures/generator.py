@@ -6,14 +6,18 @@ Development fixtures only — the scored set is sealed via bench/seal.py."""
 import argparse, json, os, random, string
 
 def _code(n_funcs):
-    rng = random.Random(1234)
     tasks = []
-    for i in range(3):  # 3 task variants per ladder point (fresh-fixture rule)
-        names = rng.sample([w for w in string.ascii_lowercase * 2], n_funcs)
+    for i in range(3):  # 3 distinct task variants per ladder point (fresh-fixture rule)
+        rng = random.Random(1234 + n_funcs * 100 + i)
+        names = rng.sample(string.ascii_lowercase, n_funcs)
         tests, prompt = [], []
-        for j, name in enumerate(names[:n_funcs]):
-            prompt.append(f"{name}(xs) returns the {'sum' if j % 2 == 0 else 'max'} of a list of numbers")
-            tests.append(f"assert {name}([1,2,3]) == {3 if j % 2 == 0 else 3}")
+        for j, name in enumerate(names):
+            op = "sum" if j % 2 == 0 else "max"
+            prompt.append(f"{name}(xs) returns the {op} of a non-empty list of numbers")
+            expected_a = 6 if op == "sum" else 3
+            expected_b = 12 if op == "sum" else 10
+            tests.append(f"assert {name}([1, 2, 3]) == {expected_a}")
+            tests.append(f"assert {name}([10, -2, 4]) == {expected_b}")
             tests.append(f"assert {name}([5]) == 5")
         tasks.append({"class": "C1", "ladder_point": n_funcs,
                       "task": {"prompt": "Write functions: " + "; ".join(prompt)},

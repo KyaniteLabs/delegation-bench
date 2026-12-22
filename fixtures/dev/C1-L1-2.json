@@ -1,1 +1,1 @@
-{"class": "C1", "ladder_point": 1, "task": {"prompt": "Write functions: h(xs) returns the sum of a list of numbers"}, "hidden_tests": ["assert h([1,2,3]) == 3", "assert h([5]) == 5"]}
+{"class": "C1", "ladder_point": 1, "task": {"prompt": "Write functions: q(xs) returns the sum of a non-empty list of numbers"}, "hidden_tests": ["assert q([1, 2, 3]) == 6", "assert q([10, -2, 4]) == 12", "assert q([5]) == 5"]}

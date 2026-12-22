@@ -11,9 +11,12 @@ the session id (provenance), judge = machine-exact on the final ASST line.
 """
 import json, os, subprocess, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from session_guard import match_session_by_task, sessions_dir, snapshot_sessions
+
 LIAM = os.path.expanduser("~/workspaces/liam-core")
 TF = os.path.join(LIAM, "tokflint.py")
-SESS = os.path.expanduser("~/.local/share/liam/sessions")
+SESS = sessions_dir()
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", "ceo-bench-2026-08-22.jsonl")
 
 TASKS = [
@@ -54,12 +57,16 @@ def main():
     with open(OUT, "w") as f:
         for cls, task, judge in TASKS:
             for i in range(1, N + 1):
-                before = set(n for n in os.listdir(SESS) if n.endswith(".jsonl"))
+                before_snap = snapshot_sessions(SESS)
+                before = set(before_snap)
                 t0 = time.time()
                 r = subprocess.run([sys.executable, TF, "run", "--task", task, "--yolo"],
                                    cwd=LIAM, capture_output=True, text=True, timeout=600)
                 wall_ms = (time.time() - t0) * 1000.0
-                sp = newest_session(before)
+                sp = match_session_by_task(
+                    task, before, sdir=SESS, before_snap=before_snap,
+                    strict_shared=os.environ.get("DELEGATION_BENCH_STRICT_INBOX") == "1",
+                )
                 ans = final_asst(sp) if sp else ""
                 ok = bool(judge(ans)) and r.returncode == 0
                 row = {"class": cls, "trial": i, "wall_ms": round(wall_ms, 1),

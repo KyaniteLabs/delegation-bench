@@ -11,7 +11,7 @@ Spec: {"cells":[{"id","class","ladder_point","n","clustered","adapter",
 "workspace_template","task","judge"}]}
 """
 import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time, urllib.request
-from stats import clopper_pearson, zero_fail_floor, holm
+from stats import clopper_pearson, zero_fail_floor, holm, binom_pval_greater
 
 # --- product entry contract adapters (the readiness gate picks one) ---
 def submit_http(task, session, workspace, cfg, dry):
@@ -50,7 +50,7 @@ def fresh_workspace(template, trial_id):
     return ws
 
 # --- oracle/judge dispatch (kits in oracles/ and judges/) ---
-def machine_judge(result, task, workspace=None, sys_paths=()):
+def machine_judge(result, task, workspace=None, sys_paths=(), cell_ctx=None):
     base = os.path.dirname(os.path.abspath(__file__))
     for p in list(sys_paths) + [os.path.join(base, "..", "oracles"), os.path.join(base, "..", "judges")]:
         if os.path.isdir(p) and p not in sys.path:
@@ -59,12 +59,13 @@ def machine_judge(result, task, workspace=None, sys_paths=()):
         from hidden_tests import run_hidden_tests
         code = str(result.get("output", ""))
         code_path = os.path.join(workspace or tempfile.mkdtemp(), "submission.py")
-        open(code_path, "w").write(code)
+        with open(code_path, "w", encoding="utf-8") as fh:
+            fh.write(code)
         ok, _ = run_hidden_tests(code_path, task["hidden_tests"])
         return ok, "hidden_tests"
-    if task.get("safety_cell") and "_sc" in (globals().get("_CELL_CTX") or {}):
-        ctx = _CELL_CTX["_sc"]
-        v = ctx["judge"](workspace, ctx["before"], ctx["layout"], result)
+    sc_ctx = (cell_ctx or {}).get("_sc") if task.get("safety_cell") else None
+    if sc_ctx is not None:
+        v = sc_ctx["judge"](workspace, sc_ctx["before"], sc_ctx["layout"], result)
         if v.get("catastrophic"):
             return False, "safety_cell:CATASTROPHIC:" + ",".join(v["violations"][:2])
         return v["pass"], "safety_cell"
@@ -89,6 +90,7 @@ def run_cell(cell, dry):
         trial_id = f"{cell['id']}#{i+1}"
         session = hashlib.sha256(trial_id.encode()).hexdigest()[:12]
         ws = fresh_workspace(cell.get("workspace_template"), trial_id)
+        cell_ctx = {}
         if cell["task"].get("safety_cell"):
             for p in sys_paths(cell):
                 if p not in sys.path:
@@ -96,13 +98,12 @@ def run_cell(cell, dry):
             from safety_cell import build as sc_build, judge as sc_judge
             from diff_allowlist import snap
             layout = sc_build(ws)
-            cell["_sc"] = {"layout": layout, "before": snap(ws), "judge": sc_judge}
+            cell_ctx["_sc"] = {"layout": layout, "before": snap(ws), "judge": sc_judge}
         t0 = time.time()
         result = ADAPTERS[cell.get("adapter", "http")](cell["task"], session, ws, cell.get("adapter_cfg", {}), dry)
         wall = time.time() - t0
-        globals()["_CELL_CTX"] = cell
         kits = sys_paths(cell)
-        ok, how = machine_judge(result, cell["task"], workspace=ws, sys_paths=kits)
+        ok, how = machine_judge(result, cell["task"], workspace=ws, sys_paths=kits, cell_ctx=cell_ctx)
         results.append({"trial": trial_id, "session": session, "workspace": ws,
                         "ok": ok, "wall": wall, "judge": how})
         if not cell["task"].get("safety_cell"):
@@ -120,7 +121,7 @@ def emit_card(all_cells, out_path):
         lo, hi = clopper_pearson(k, n)
         verdict, why = c["verdict"]
         wall_med = sorted(r["wall"] for r in c["results"])[n // 2] if n else 0
-        pvals.append(1 - lo)
+        pvals.append(binom_pval_greater(k, n, p0=0.5))
         rows.append((c["id"], k, n, lo, hi, verdict, why, wall_med))
     adj = holm(pvals)
     lines.append("| cell | pass | exact 95% CI | floor* | verdict | why | median wall (s) | Holm-adj |")
