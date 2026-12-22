@@ -4,9 +4,12 @@ Real information-rich screenshots (the 6/6-validated set) + 3 NEW unseen
 images for overfit resistance. n=5 screen per image."""
 import json, os, subprocess, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from session_guard import match_session_by_task, sessions_dir, snapshot_sessions
+
 LIAM = os.path.expanduser("~/workspaces/liam-core")
 TF = os.path.join(LIAM, "tokflint.py")
-SESS = os.path.expanduser("~/.local/share/liam/sessions")
+SESS = sessions_dir()
 FIX = os.path.expanduser("~/workspaces/qwen38-27b-strix-halo/results/vision-real-2026-08-20/fixtures")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", "vision-cells-2026-08-22.jsonl")
 N = int(os.environ.get("BENCH_N", "5"))
@@ -35,16 +38,16 @@ def main():
     with open(OUT, "w") as f:
         for cell_id, img, q, expect in CELLS:
             for i in range(1, N + 1):
-                before = set(n for n in os.listdir(SESS) if n.endswith(".jsonl"))
+                before_snap = snapshot_sessions(SESS)
+                before = set(before_snap)
                 t0 = time.time()
                 r = subprocess.run([sys.executable, TF, "run", "--task", q, "--image", img, "--yolo"],
                                    cwd=LIAM, capture_output=True, text=True, timeout=300)
                 wall = (time.time() - t0) * 1000
-                sp = None
-                for _ in range(20):
-                    new = [n for n in os.listdir(SESS) if n.endswith(".jsonl") and n not in before]
-                    if new: sp = os.path.join(SESS, sorted(new)[-1]); break
-                    time.sleep(0.5)
+                sp = match_session_by_task(
+                    q, before, sdir=SESS, before_snap=before_snap,
+                    strict_shared=os.environ.get("DELEGATION_BENCH_STRICT_INBOX") == "1",
+                )
                 ans = final_asst(sp) if sp else ""
                 ok = expect.lower() in ans.lower() and r.returncode == 0
                 row = {"cell": cell_id, "trial": i, "wall_ms": round(wall, 1), "ok": ok,

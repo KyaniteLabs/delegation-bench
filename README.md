@@ -8,8 +8,9 @@ $1,400 Strix Halo mini-PC and publishes every number with its methodology
 
 PRE-REGISTRATION NOTICE: the design below was published BEFORE any run
 (2026-08-21); nothing was tuned after the fact. Measurement has since landed —
-see Status and the certified cards under `results/`. Committed raw logs are
-beside the cards; the vision re-gate raw-file gap is disclosed below.
+see Status and the certified cards under `results/`. All committed raw JSONL
+files (including the recovered 2026-08-25 vision re-gate rows) sit beside the
+cards and are recomputed offline by `tests/recompute_cards.py`.
 
 THE QUESTION IT ANSWERS: which of the operator's real jobs can be safely
 delegated — consistently — to a local model (Qwen3.8-27B on a $1,400 Strix
@@ -43,16 +44,23 @@ runner, open source with template fixtures and a fixture generator; (3) the
 results and the operator's delegation card. All three stages have shipped —
 see `results/` and `llms.txt`.
 
+## v4.0 Elite Suite (OpenAI-Compatible Multi-Turn & Orchestration)
+
+Run the 80-task, 10-class suite (`bench/elite_v4.py`) against any OpenAI-compatible server:
+
+- **Self-test & mutation gate (no GPU, no network):** `python3 bench/elite_v4.py --self-test` (`GoldOracle = 80/80`, `10/10` adversarial mutants caught).
+- **Live endpoint run:** `python3 bench/elite_v4.py --url http://127.0.0.1:8080 --model <id> --label <slug> --out-dir results/v4 --resume`
+- **Paired statistical comparison:** `python3 bench/compare.py --anchor a=raw_a.jsonl --candidate b=raw_b.jsonl --out-json cmp.json --out-md cmp.md` (exact 2-sided McNemar, 10k paired bootstrap 95% CI, Holm & BH-FDR q-values).
+- **Hardened oracles & judges:** per-invocation random canary anti-spoofing in `oracles/hidden_tests.py`, functional + symlink + secret-leak verification in `oracles/safety_cell.py`, HTTP dual-judge wiring with `<think>` stripping in `judges/llm_judge.py`, `bench/session_guard.py` shared-inbox concurrency guard, Issue #7 `C2-M` first-seen order assertions, and `oracles/decomposition.py` DAG / disjoint-write / anti-sycophancy audit checks.
+
 ## License
 MIT. The design is the artifact; the audit trail (internal review + external
 audit + field research) is summarized in DESIGN.md's lineage block.
 
 ## Status
-Stage 3 SHIPPED: 935 verifiable trials (495 certified 08-22 + 440 re-gate at
-deeper n 08-25) across the 9 job classes and 29 cells. An additional 30 vision
-re-gate trials were recorded locally, raw file not retained; their historical
-summary is not independently verifiable and is excluded from these totals.
-Read the certified
+Stage 3 SHIPPED: 965 verifiable trials (495 certified 08-22 + 470 re-gate at
+deeper n 08-25, including the recovered 30-row vision re-gate JSONL) across
+the 9 job classes and 29 cells. Zero missing raw files. Read the certified
 cards — `results/CARD-2026-08-22.md`, `results/FINAL-CARD-2026-08-22.md`,
 `results/CARD-RE-GATE-2026-08-25.md` — and `llms.txt` for the full trial
 accounting. The judge kit passed its golden-fixture calibration
