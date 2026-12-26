@@ -8,19 +8,48 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # Stdlib-only self-tests: no GPU, no network. Each script exits 1 on any FAIL.
+      # Stdlib-only self-tests: no GPU, no network. Run concurrently across available cores.
       - run: |
-          set -e
-          for t in tests/test_*.py; do
-            echo "::group::$t"
-            python "$t"
-            echo "::endgroup::"
-          done
+          python - <<'PY'
+          import concurrent.futures, glob, os, subprocess, sys, time
+
+          tests = sorted(glob.glob("tests/test_*.py"))
+          if not tests:
+              raise SystemExit("No tests/test_*.py files discovered")
+          workers = max(1, min(os.cpu_count() or 4, len(tests)))
+          t_all = time.monotonic()
+
+          def run_one(path):
+              t0 = time.monotonic()
+              proc = subprocess.run([sys.executable, path], capture_output=True, text=True)
+              return path, proc.returncode, time.monotonic() - t0, proc.stdout, proc.stderr
+
+          failed = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+              for path, rc, dt, out, err in pool.map(run_one, tests):
+                  print(f"::group::{path} ({dt:.2f}s, rc={rc})")
+                  if out:
+                      print(out, end="" if out.endswith("\n") else "\n")
+                  if err:
+                      print(err, end="" if err.endswith("\n") else "\n", file=sys.stderr)
+                  print("::endgroup::")
+                  if rc != 0:
+                      failed.append((path, rc))
+
+          print(f"Ran {len(tests)} test scripts across {workers} workers in {time.monotonic() - t_all:.2f}s wall")
+          if failed:
+              raise SystemExit(f"Failed tests: {failed}")
+          PY
